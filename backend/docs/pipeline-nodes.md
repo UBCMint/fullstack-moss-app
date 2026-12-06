@@ -102,6 +102,9 @@ earlier. Per-branch streams would need a protocol change.
 
 ---
 
+Settings are read once, when the session starts. To change a cutoff, window size or
+resampling rate, press Stop and then Start; the nodes are locked while streaming.
+
 ## `source`
 
 No config. Send `{}`.
@@ -156,7 +159,14 @@ Checked when the stream starts: cutoffs above 0, below half the sample rate at t
 The FIR filter delays the signal by half its length: about `1.65 / transition_width` seconds,
 using the narrower of the transition widths `min(max(0.25 × l_freq, 2), l_freq)` (high-pass)
 and `min(max(0.25 × h_freq, 2), nyquist - h_freq)` (low-pass). For `l_freq: 1` that's about
-1.6 s. Use IIR for lower latency.
+1.6 s. The stage moves its output's timestamps back by that delay, so a filtered event is
+stamped when it actually happened and still lines up with labels and the raw data in the
+database; the stream just arrives that much later than real time. The first stretch of output
+(about one filter length) is the filter filling up and isn't representative. The IIR filter
+has no such delay.
+
+A FIR longer than 16,384 taps (a cutoff below about 0.05 Hz at 256 Hz) is rejected when the
+stream starts, because it would be too slow to run live. Raise the cutoff or use IIR.
 
 Frontend: the filter node sends `lowpass` as `{l_freq: null, h_freq}`, `highpass` as
 `{l_freq, h_freq: null}` and `bandpass` as both. `DEFAULT_PROCESSING` fills in the rest

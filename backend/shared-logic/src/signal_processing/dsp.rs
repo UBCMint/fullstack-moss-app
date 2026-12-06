@@ -49,16 +49,38 @@ fn butterworth4(highpass: bool, cutoff_hz: f64, fs: f64) -> Vec<Biquad> {
         .collect()
 }
 
-// windowed-sinc FIR (hamming), with MNE's default transition bandwidths and length
-fn design_fir(l_freq: Option<f64>, h_freq: Option<f64>, fs: f64) -> Vec<f64> {
+/// Longest FIR we'll run live. Cost per sample grows with the tap count, and the tap count
+/// grows as the narrowest transition band shrinks (about 1 / cutoff), so a very low cutoff
+/// would stall the stream. At 256 Hz this allows cutoffs down to about 0.05 Hz.
+pub const MAX_FIR_TAPS: usize = 16_384;
+
+// transition bandwidths, like MNE's defaults
+fn fir_transitions(
+    l_freq: Option<f64>,
+    h_freq: Option<f64>,
+    fs: f64,
+) -> (Option<f64>, Option<f64>) {
     let nyquist = fs / 2.0;
-    let l_trans = l_freq.map(|l| (0.25 * l).max(2.0).min(l));
-    let h_trans = h_freq.map(|h| (0.25 * h).max(2.0).min(nyquist - h));
+    (
+        l_freq.map(|l| (0.25 * l).max(2.0).min(l)),
+        h_freq.map(|h| (0.25 * h).max(2.0).min(nyquist - h)),
+    )
+}
+
+// number of taps (always odd, so the filter has an integer group delay)
+fn fir_len(l_freq: Option<f64>, h_freq: Option<f64>, fs: f64) -> usize {
+    let (l_trans, h_trans) = fir_transitions(l_freq, h_freq, fs);
     let narrowest = l_trans
         .into_iter()
         .chain(h_trans)
         .fold(f64::INFINITY, f64::min);
-    let n = (3.3 / narrowest * fs).ceil() as usize | 1;
+    (3.3 / narrowest * fs).ceil() as usize | 1
+}
+
+// windowed-sinc FIR (hamming), with MNE's default transition bandwidths and length
+fn design_fir(l_freq: Option<f64>, h_freq: Option<f64>, fs: f64) -> Vec<f64> {
+    let (l_trans, h_trans) = fir_transitions(l_freq, h_freq, fs);
+    let n = fir_len(l_freq, h_freq, fs);
     let mid = (n - 1) as f64 / 2.0;
 
     let lowpass = |fc: f64, i: usize| {
@@ -158,6 +180,13 @@ impl StreamFilter {
             }
             FilterKind::Iir(sections)
         } else {
+            let n_taps = fir_len(l_freq, h_freq, fs);
+            if n_taps > MAX_FIR_TAPS {
+                return Err(format!(
+                    "These cutoffs need a {n_taps}-tap FIR filter, which is too long to run live. \
+                     Raise the lowest cutoff or use the IIR filter."
+                ));
+            }
             let taps = design_fir(l_freq, h_freq, fs);
             FilterKind::Fir {
                 history: vec![0.0; taps.len()],
@@ -170,6 +199,16 @@ impl StreamFilter {
 
     pub fn process(&mut self, input: &[f64]) -> Vec<f64> {
         input.iter().map(|&x| self.step(x)).collect()
+    }
+
+    /// How many samples later than the input the filter's output lines up. A linear-phase FIR
+    /// delays everything by half its length; the IIR filter is treated as having no delay
+    /// (its phase shift is small and frequency-dependent).
+    pub fn group_delay_samples(&self) -> usize {
+        match &self.kind {
+            FilterKind::Fir { taps, .. } => (taps.len() - 1) / 2,
+            FilterKind::Iir(_) => 0,
+        }
     }
 
     fn step(&mut self, x: f64) -> f64 {
@@ -346,6 +385,24 @@ mod tests {
                 assert!((a - b).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn fir_reports_its_group_delay_and_iir_has_none() {
+        let fir = StreamFilter::new(Some(1.0), Some(50.0), false, FS).unwrap();
+        let iir = StreamFilter::new(Some(1.0), Some(50.0), true, FS).unwrap();
+        assert_eq!(fir.group_delay_samples(), 422); // 845 taps at 256 Hz
+        assert_eq!(iir.group_delay_samples(), 0);
+    }
+
+    #[test]
+    fn fir_that_would_be_too_long_is_rejected_but_iir_is_fine() {
+        let err = StreamFilter::new(Some(0.01), None, false, FS).unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+        assert!(err.contains("IIR"), "{err}");
+        assert!(StreamFilter::new(Some(0.01), None, true, FS).is_ok());
+        // the slowest cutoff the UI is likely to use still works
+        assert!(StreamFilter::new(Some(0.1), None, false, FS).is_ok());
     }
 
     #[test]
