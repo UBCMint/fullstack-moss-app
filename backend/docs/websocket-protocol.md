@@ -296,9 +296,3 @@ code and then removed from this list alongside any update to this document.
    and starting again.
 4. All chart nodes show the same stream (the end of the processing chain), even when they
    branch off earlier in the pipeline.
-5. **The frontend still reads the old `signals` field.** `normalizeBatch` in
-   `frontend/context/WebSocketContext.tsx` hasn't been moved to `eeg`/`emg` yet, so live
-   batches fail to parse there until it is. Likewise the frontend's CSV parsers
-   (`label-node.tsx`, `signal-graph-node.tsx`) look for `channel1..4`/`ch1..4` headers and the
-   `EegDataRow` type in `lib/session-api.ts` still has `channel1..4`. (The frontend PR for the
-   12-channel layout fixes this.)
