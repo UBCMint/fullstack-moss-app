@@ -1,18 +1,21 @@
 //! Channel layout of the acquisition device.
 //!
 //! Every LSL sample carries `eeg` EEG channels followed by `emg` EMG channels, in that order.
-//! The layout is a property of the hardware, not of the client's pipeline, so it is read from
-//! the environment once per session ([`ChannelLayout::from_env`]) rather than sent over the
-//! websocket.
+//! The layout is a property of the hardware, not of the client's pipeline, so a live session
+//! reads it from the LSL stream it connects to: its channel count gives the layout
+//! ([`ChannelLayout::from_stream_channels`]). It is not sent over the websocket by the client.
+//!
+//! The maximums match the columns of the `eeg_data` table (`eeg1..eeg8`, `emg1..emg4`).
+//! A device with fewer channels (e.g. a 4-channel Muse: 4 EEG, 0 EMG) stores `NULL` in the
+//! unused columns.
+//!
+//! `EEG_CHANNEL_COUNT` / `EMG_CHANNEL_COUNT` ([`ChannelLayout::from_env`], default 8 + 4) only
+//! size the built-in mock source, which has no device to ask.
 //!
 //! | Env var             | Default | Max                  |
 //! |---------------------|---------|----------------------|
 //! | `EEG_CHANNEL_COUNT` | `8`     | [`MAX_EEG_CHANNELS`] |
 //! | `EMG_CHANNEL_COUNT` | `4`     | [`MAX_EMG_CHANNELS`] |
-//!
-//! The maximums match the columns of the `eeg_data` table (`eeg1..eeg8`, `emg1..emg4`).
-//! A device with fewer channels (e.g. a 4-channel Muse: `EEG_CHANNEL_COUNT=4`,
-//! `EMG_CHANNEL_COUNT=0`) stores `NULL` in the unused columns.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -152,6 +155,22 @@ impl ChannelLayout {
             return Err(ChannelLayoutError::NoChannels);
         }
         Ok(Self { eeg, emg })
+    }
+
+    /// Layout of a stream that carries `channels` values per sample: the first
+    /// [`MAX_EEG_CHANNELS`] are EEG and up to [`MAX_EMG_CHANNELS`] after them are EMG. Values
+    /// beyond that are ignored. A 4-channel Muse is 4 EEG and no EMG; the 12-channel Signals
+    /// headset is 8 EEG + 4 EMG.
+    ///
+    /// This is how a live session learns its layout: from the LSL stream itself, so the device
+    /// decides, not an environment variable.
+    pub fn from_stream_channels(channels: usize) -> Result<Self, ChannelLayoutError> {
+        Self::new(
+            channels.min(MAX_EEG_CHANNELS),
+            channels
+                .saturating_sub(MAX_EEG_CHANNELS)
+                .min(MAX_EMG_CHANNELS),
+        )
     }
 
     /// Reads `EEG_CHANNEL_COUNT` / `EMG_CHANNEL_COUNT`, using the default for unset vars.
@@ -357,6 +376,20 @@ mod tests {
         .unwrap();
         assert_eq!(labels.eeg, vec!["TP9", "AF7", "AF8", "TP10"]);
         assert!(labels.emg.is_empty());
+    }
+
+    #[test]
+    fn layout_comes_from_the_streams_channel_count() {
+        let l = |n| ChannelLayout::from_stream_channels(n).unwrap();
+        assert_eq!((l(4).eeg(), l(4).emg()), (4, 0)); // 4-channel Muse
+        assert_eq!((l(8).eeg(), l(8).emg()), (8, 0));
+        assert_eq!((l(10).eeg(), l(10).emg()), (8, 2));
+        assert_eq!((l(12).eeg(), l(12).emg()), (8, 4)); // Signals headset
+        assert_eq!((l(20).eeg(), l(20).emg()), (8, 4)); // extra channels are ignored
+        assert_eq!(
+            ChannelLayout::from_stream_channels(0),
+            Err(ChannelLayoutError::NoChannels)
+        );
     }
 
     #[test]
