@@ -16,6 +16,11 @@
 //! Samples are paced against a deadline so the real rate matches the nominal 256 Hz. It runs
 //! until the cancellation token fires.
 //!
+//! Set `MOCK_EEG_FLAT_CHANNEL` to a channel index (EEG channels first, then EMG: 0-7 are EEG and
+//! 8-11 are EMG with the default layout) to hold that channel at a constant
+//! value, like an unplugged electrode. The EEG Signal Quality node should then show Poor and
+//! name that channel.
+//!
 //! It is started by `bc::start_broadcast` for every connection, and `lsl::receive_eeg` picks
 //! the first `EEG` stream it finds. So a real `muselsl` stream and the mock (or several
 //! connections' mocks) can be mixed up. The loop uses `thread::sleep`, which blocks a tokio
@@ -165,6 +170,15 @@ pub async fn generate_mock_data(
     // Create outlet
     let outlet = StreamOutlet::new(&stream_info, 0, 360)?; // 0 = default chunk size, 360 = max buffered
 
+    // Hold one channel at a constant value, like an unplugged electrode (index into all channels:
+    // EEG first, then EMG).
+    let flat_channel: Option<usize> = std::env::var("MOCK_EEG_FLAT_CHANNEL")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
+    if let Some(c) = flat_channel {
+        info!("Mock EEG: channel {} is flat (MOCK_EEG_FLAT_CHANNEL)", c);
+    }
+
     info!(
         "Mock stream created ({} EEG + {} EMG channels). Sending data...",
         layout.eeg(),
@@ -182,7 +196,11 @@ pub async fn generate_mock_data(
             break;
         }
 
-        outlet.push_sample_ex(&generator.next_sample(), lsl::local_clock(), true)?;
+        let mut sample = generator.next_sample();
+        if let Some(flat) = sample.get_mut(flat_channel.unwrap_or(usize::MAX)) {
+            *flat = 50.0;
+        }
+        outlet.push_sample_ex(&sample, lsl::local_clock(), true)?;
 
         // Pace against a deadline so the average rate is exactly MOCK_SAMPLE_RATE_HZ
         next_deadline += sample_period;

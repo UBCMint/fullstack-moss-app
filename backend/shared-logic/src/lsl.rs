@@ -12,7 +12,8 @@
 //!   are reported here),
 //! - collects samples shaped by the layout (shorter samples: dropped; extra trailing
 //!   channels: ignored), converts LSL clock time to UTC, and every `chunk_size` samples runs
-//!   the chain, runs ML on the EEG channels the models were trained on, and publishes a
+//!   the chain, rates the signal reaching each Signal Quality node, runs ML on the EEG
+//!   channels the models were trained on, and publishes a
 //!   [`SessionBatch`],
 //! - on cancellation, publishes whatever samples are left as a final, shorter batch.
 //!
@@ -29,10 +30,11 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::channels::ChannelLayout;
-use crate::pipeline::ProcessingPlan;
+use crate::pipeline::{ProcessingPlan, StageKind};
 use crate::protocol::{ClientError, ErrorCode};
 use crate::signal_processing::chain::{Block, ProcessingChain};
 use crate::signal_processing::pipeline_gateway::{MlChannelSelection, MlRequest, PipelineGateway};
+use crate::signal_processing::quality::{self, QualityLevel, QualityReport, SignalKind};
 
 // Re-exported so `crate::lsl::EEGDataPacket` keeps working.
 pub use crate::packet::EEGDataPacket;
@@ -47,6 +49,57 @@ const FALLBACK_SAMPLE_RATE: f64 = 256.0;
 pub struct SessionBatch {
     pub raw: EEGDataPacket,
     pub processed: EEGDataPacket,
+}
+
+struct QualityTap {
+    node_id: String,
+    signal: SignalKind,
+    // the stream channels this node rates (EEG or EMG, per the session's layout)
+    channels: std::ops::Range<usize>,
+    // the node rates outputs[stage]: what reaches it
+    stage: usize,
+    sfreq: f64,
+    last_level: Option<QualityLevel>,
+}
+
+impl QualityTap {
+    fn assess(&mut self, outputs: &[Block]) -> Option<QualityReport> {
+        let input = &outputs[self.stage];
+        let report = quality::assess(
+            &self.node_id,
+            self.signal,
+            &input.signals,
+            self.channels.clone(),
+            self.sfreq,
+        )?;
+        // log changes, not every window, so failures can be counted without flooding the log
+        if self.last_level != Some(report.level) {
+            let failing: Vec<_> = report
+                .failing_channels()
+                .map(|c| format!("ch{} {:?}", c.channel, c.issues))
+                .collect();
+            if report.level == QualityLevel::Strong {
+                info!(
+                    "{:?} quality ({}): {:?}",
+                    self.signal, self.node_id, report.level
+                );
+            } else {
+                warn!(
+                    "{:?} quality ({}): {:?} {:?}",
+                    self.signal, self.node_id, report.level, failing
+                );
+            }
+            self.last_level = Some(report.level);
+        }
+        Some(report)
+    }
+}
+
+// What each window runs through: the processing chain, the quality ratings, and the ML node.
+struct Processing {
+    chain: ProcessingChain,
+    quality_taps: Vec<QualityTap>,
+    ml: Option<MlRunner>,
 }
 
 struct MlRunner {
@@ -78,6 +131,23 @@ pub async fn receive_eeg(
         let _ = layout_tx.send(layout);
 
         let chain = ProcessingChain::new(&plan, sample_rate, &layout)?;
+        let quality_taps = plan
+            .stages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, stage)| match &stage.kind {
+                StageKind::Quality(config) => Some(QualityTap {
+                    node_id: stage.node_id.clone(),
+                    signal: config.signal,
+                    // which stream channels this node rates, from the stream's layout
+                    channels: config.signal.channels(&layout),
+                    stage: i,
+                    sfreq: chain.rate_after(i),
+                    last_level: None,
+                }),
+                _ => None,
+            })
+            .collect();
 
         // The ML models take a fixed subset of the EEG channels; EMG is never a model input.
         let ml = match &plan.ml {
@@ -114,8 +184,11 @@ pub async fn receive_eeg(
             tx,
             cancel_token,
             plan.window.chunk_size,
-            chain,
-            ml,
+            Processing {
+                chain,
+                quality_taps,
+                ml,
+            },
             layout,
         ))
     });
@@ -215,10 +288,14 @@ fn run_eeg_collection(
     tx: Sender<Arc<SessionBatch>>,
     cancel_token: CancellationToken,
     chunk_size: usize,
-    mut chain: ProcessingChain,
-    ml: Option<MlRunner>,
+    processing: Processing,
     layout: ChannelLayout,
 ) -> (u32, u32) {
+    let Processing {
+        mut chain,
+        mut quality_taps,
+        ml,
+    } = processing;
     let mut count = 0;
     let mut drop = 0;
     let mut pending = Block::empty(layout.total());
@@ -229,7 +306,14 @@ fn run_eeg_collection(
 
     let mut publish = |pending: &mut Block, count: &mut u32, drop: &mut u32| {
         let window = std::mem::replace(pending, Block::empty(layout.total()));
-        match process_and_send(window, &mut chain, ml.as_ref(), &tx, &layout) {
+        match process_and_send(
+            window,
+            &mut chain,
+            &mut quality_taps,
+            ml.as_ref(),
+            &tx,
+            &layout,
+        ) {
             Ok(()) => *count += 1,
             Err(e) => {
                 error!("Process/send error: {}", e);
@@ -316,6 +400,7 @@ fn accumulate_sample(
 fn process_and_send(
     window: Block,
     chain: &mut ProcessingChain,
+    quality_taps: &mut [QualityTap],
     ml: Option<&MlRunner>,
     tx: &Sender<Arc<SessionBatch>>,
     layout: &ChannelLayout,
@@ -325,6 +410,10 @@ fn process_and_send(
     }
 
     let mut outputs = chain.process(window.clone());
+    let quality = quality_taps
+        .iter_mut()
+        .filter_map(|tap| tap.assess(&outputs))
+        .collect();
 
     let ml_result = ml.and_then(|ml| {
         let input = &outputs[ml.after_stage];
@@ -355,14 +444,13 @@ fn process_and_send(
     let processed = outputs
         .pop()
         .expect("chain returns at least the raw window");
+    let mut processed_packet =
+        EEGDataPacket::from_signals(layout, processed.timestamps, processed.signals, ml_result);
+    // one report per Signal Quality node; the safety gate (40A) reads these too
+    processed_packet.quality = quality;
     let batch = SessionBatch {
         raw: EEGDataPacket::from_signals(layout, window.timestamps, window.signals, None),
-        processed: EEGDataPacket::from_signals(
-            layout,
-            processed.timestamps,
-            processed.signals,
-            ml_result,
-        ),
+        processed: processed_packet,
     };
 
     tx.send(Arc::new(batch))

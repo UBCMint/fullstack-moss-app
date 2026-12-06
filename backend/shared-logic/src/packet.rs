@@ -14,6 +14,7 @@ use crate::channels::{
 };
 use crate::models::EegDataRow;
 use crate::signal_processing::pipeline_gateway::PipelineOutput;
+use crate::signal_processing::quality::QualityReport;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct EEGDataPacket {
@@ -21,6 +22,9 @@ pub struct EEGDataPacket {
     pub eeg: Vec<Vec<f64>>,
     pub emg: Vec<Vec<f64>>,
     pub ml_result: Option<PipelineOutput>,
+    /// One report per Signal Quality node (the safety gate, 40A, reads these too).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality: Vec<QualityReport>,
 }
 
 /// First message the server sends after a valid init message, before any batch:
@@ -61,6 +65,7 @@ impl EEGDataPacket {
             eeg: channels(layout.eeg()),
             emg: channels(layout.emg()),
             ml_result: None,
+            quality: Vec::new(),
         }
     }
 
@@ -78,6 +83,7 @@ impl EEGDataPacket {
             eeg: signals,
             emg,
             ml_result,
+            quality: Vec::new(),
         }
     }
 
@@ -140,6 +146,7 @@ impl EEGDataPacket {
             eeg: slice(&self.eeg),
             emg: slice(&self.emg),
             ml_result: None,
+            quality: Vec::new(),
         }
     }
 

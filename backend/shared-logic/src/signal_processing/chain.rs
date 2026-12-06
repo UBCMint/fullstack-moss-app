@@ -180,7 +180,7 @@ impl ProcessingChain {
                         rate,
                     )
                 }
-                StageKind::Filter(_) | StageKind::Passthrough(_) => {
+                StageKind::Filter(_) | StageKind::Quality(_) | StageKind::Passthrough(_) => {
                     (RuntimeStage::Passthrough, rate)
                 }
                 StageKind::Resample(config) => match config.target_hz {
