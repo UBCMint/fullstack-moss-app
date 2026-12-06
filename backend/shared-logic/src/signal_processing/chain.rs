@@ -49,7 +49,12 @@ impl Block {
 }
 
 enum RuntimeStage {
-    Filter(Vec<StreamFilter>),
+    Filter {
+        filters: Vec<StreamFilter>,
+        // how much later than its input the output lines up (FIR group delay), so the
+        // output's timestamps can be moved back to when the signal actually happened
+        delay_ns: i64,
+    },
     Resample {
         resampler: Resampler,
         origin: Option<i64>,
@@ -61,13 +66,18 @@ impl RuntimeStage {
     fn run(&mut self, block: Block) -> Block {
         match self {
             RuntimeStage::Passthrough => block,
-            RuntimeStage::Filter(filters) => Block {
+            RuntimeStage::Filter { filters, delay_ns } => Block {
                 signals: filters
                     .iter_mut()
                     .zip(&block.signals)
                     .map(|(f, ch)| f.process(ch))
                     .collect(),
-                timestamps: block.timestamps,
+                // output sample i reflects the input from `delay` samples earlier
+                timestamps: block
+                    .timestamps
+                    .into_iter()
+                    .map(|t| t - chrono::Duration::nanoseconds(*delay_ns))
+                    .collect(),
             },
             RuntimeStage::Resample { resampler, origin } => {
                 // nanoseconds since the stage's first sample; the origin has to stay fixed
@@ -125,7 +135,9 @@ impl ProcessingChain {
                         })
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|e| PipelineError::at(&stage.node_id, e))?;
-                    (RuntimeStage::Filter(filters), rate)
+                    let delay_samples = filters.first().map_or(0, |f| f.group_delay_samples());
+                    let delay_ns = (delay_samples as f64 / rate * 1e9).round() as i64;
+                    (RuntimeStage::Filter { filters, delay_ns }, rate)
                 }
                 StageKind::Filter(_) | StageKind::Passthrough(_) => {
                     (RuntimeStage::Passthrough, rate)
@@ -240,6 +252,64 @@ mod tests {
             block(48, 80, 256.0),
             "overlap keeps real samples and times"
         );
+    }
+
+    // A pulse through a linear-phase FIR comes out `delay` samples later. The stage moves the
+    // timestamps back by that much, so the filtered pulse is stamped when it really happened.
+    #[test]
+    fn fir_output_is_stamped_when_the_signal_happened() {
+        let fs = 256.0;
+        let pulse_at = 600;
+        let stages = vec![StageKind::Filter(PreprocessingConfig {
+            l_freq: None,
+            h_freq: Some(20.0),
+            use_iir: false,
+            ..Default::default()
+        })];
+        let mut chain = ProcessingChain::new(&plan(stages, 0), fs, 2).unwrap();
+
+        let (mut times, mut values) = (Vec::new(), Vec::new());
+        for start in (0..2048).step_by(64) {
+            let mut b = block(start, 64, fs);
+            for ch in &mut b.signals {
+                for (i, v) in ch.iter_mut().enumerate() {
+                    *v = if start + i == pulse_at { 1.0 } else { 0.0 };
+                }
+            }
+            let out = chain.process(b).pop().unwrap();
+            times.extend(out.timestamps);
+            values.extend(out.signals[0].clone());
+        }
+
+        let peak = values
+            .iter()
+            .enumerate()
+            .fold(
+                (0, 0.0f64),
+                |a, (i, v)| if v.abs() > a.1 { (i, v.abs()) } else { a },
+            )
+            .0;
+        let pulse_time = block(pulse_at, 1, fs).timestamps[0];
+        let off_by = (times[peak] - pulse_time).num_nanoseconds().unwrap().abs();
+        assert!(
+            off_by < 1_000_000_000 / fs as i64,
+            "filtered pulse is stamped {off_by} ns away from where it happened"
+        );
+        // without the compensation the peak would sit (taps - 1) / 2 samples late
+        assert!(peak > pulse_at, "the FIR does delay its output");
+    }
+
+    #[test]
+    fn iir_filter_leaves_timestamps_alone() {
+        let stages = vec![StageKind::Filter(PreprocessingConfig {
+            l_freq: None,
+            h_freq: Some(20.0),
+            use_iir: true,
+            ..Default::default()
+        })];
+        let mut chain = ProcessingChain::new(&plan(stages, 0), 256.0, 2).unwrap();
+        let out = chain.process(block(0, 64, 256.0)).pop().unwrap();
+        assert_eq!(out.timestamps, block(0, 64, 256.0).timestamps);
     }
 
     #[test]
