@@ -10,6 +10,8 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use crate::channels::ChannelLayout;
+
 // below this variance (after removing the mean) the channel is flat
 const FLATLINE_VARIANCE: f64 = 0.1;
 // above this amplitude (after removing the mean) the amplifier is railing
@@ -20,11 +22,6 @@ const LINE_FREQ_HZ: f64 = 60.0;
 // fewer samples than this can't be rated (one sample always looks flat), so no report
 pub const MIN_SAMPLES: usize = 10;
 
-// Which stream channels carry which signal. Today's source is a 4-channel EEG headset with no
-// EMG, so the EMG node reports NoSignal. Update both when 31A (8 EEG + 4 EMG) lands.
-pub const EEG_CHANNELS: Range<usize> = 0..4;
-pub const EMG_CHANNELS: Range<usize> = 4..4;
-
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SignalKind {
@@ -34,10 +31,12 @@ pub enum SignalKind {
 }
 
 impl SignalKind {
-    pub fn channels(self) -> Range<usize> {
+    /// The stream channels that carry this signal in `layout`: EEG channels come first, then
+    /// EMG. A device without EMG gives an empty range, which rates as `NoSignal`.
+    pub fn channels(self, layout: &ChannelLayout) -> Range<usize> {
         match self {
-            SignalKind::Eeg => EEG_CHANNELS,
-            SignalKind::Emg => EMG_CHANNELS,
+            SignalKind::Eeg => 0..layout.eeg(),
+            SignalKind::Emg => layout.eeg()..layout.total(),
         }
     }
 }
@@ -283,6 +282,41 @@ mod tests {
 
         let nan = vec![vec![f64::NAN; 64]; 2];
         assert_eq!(eeg(&nan).level, QualityLevel::NoSignal);
+    }
+
+    #[test]
+    fn channel_ranges_come_from_the_layout() {
+        let signals = |l: &ChannelLayout| SignalKind::Eeg.channels(l).end;
+        let full = ChannelLayout::new(8, 4).unwrap(); // Signals headset
+        assert_eq!(SignalKind::Eeg.channels(&full), 0..8);
+        assert_eq!(SignalKind::Emg.channels(&full), 8..12);
+        let muse = ChannelLayout::new(4, 0).unwrap(); // 4-channel Muse: no EMG
+        assert_eq!(SignalKind::Eeg.channels(&muse), 0..4);
+        assert!(SignalKind::Emg.channels(&muse).is_empty());
+        assert_eq!(signals(&muse), 4);
+
+        // an EMG node on a device without EMG reports NoSignal; with EMG it rates those channels
+        let data: Vec<_> = (0..12).map(|c| noise(c, 256)).collect();
+        let emg = assess(
+            "q",
+            SignalKind::Emg,
+            &data,
+            SignalKind::Emg.channels(&full),
+            FS,
+        )
+        .unwrap();
+        assert_eq!(emg.level, QualityLevel::Strong);
+        assert_eq!(emg.channels.len(), 4);
+        assert_eq!(emg.channels[0].channel, 8);
+        let none = assess(
+            "q",
+            SignalKind::Emg,
+            &data[..4],
+            SignalKind::Emg.channels(&muse),
+            FS,
+        )
+        .unwrap();
+        assert_eq!(none.level, QualityLevel::NoSignal);
     }
 
     #[test]

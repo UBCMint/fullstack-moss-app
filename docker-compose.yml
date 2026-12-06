@@ -56,7 +56,19 @@ services:
       DATABASE_URL: postgres://postgres:my_secure_password_123@db:5432/postgres
       WS_HOST: 0.0.0.0 
       WS_PORT: 8080
-      # set to 0-3 to flatten that mock channel (tests the EEG Signal Quality node)
+      # A real device's channel layout is read from its LSL stream (EEG first, then EMG).
+      # These two only size the built-in mock source (a 4-channel Muse look-alike would be 4 and 0).
+      EEG_CHANNEL_COUNT: 8
+      EMG_CHANNEL_COUNT: 4
+      # Optional channel names sent to the client (one per channel, defaults to "EEG 1", ...).
+      # Names must match the stream's layout, or they are ignored with a warning.
+      # Muse: EEG_CHANNEL_LABELS: "TP9,AF7,AF8,TP10" and EMG_CHANNEL_LABELS: ""
+      # EEG_CHANNEL_LABELS: "Fp1,Fp2,C3,C4,P3,P4,O1,O2"
+      # EMG_CHANNEL_LABELS: "EMG 1,EMG 2,EMG 3,EMG 4"
+      # EEG channels (0-based) fed to the 4-channel ML models
+      ML_EEG_CHANNELS: "0,1,2,3"
+      # Hold one mock channel flat, like an unplugged electrode, to test the Signal Quality
+      # nodes. 0-7 are EEG channels, 8-11 are EMG (with the default 8 + 4 mock layout).
       MOCK_EEG_FLAT_CHANNEL: ${MOCK_EEG_FLAT_CHANNEL:-}
     command: ["./websocket-server"]
     depends_on:

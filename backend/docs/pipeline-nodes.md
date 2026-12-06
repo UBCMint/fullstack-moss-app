@@ -76,12 +76,12 @@ window connected to the source, terminal outputs, no loops. The backend checks a
 ## How the stages fit together
 
 ```
-                     ┌───────── raw samples (no overlap) ───────────────► TimescaleDB
-LSL ──► window ──────┤
- (stream rate)       └──► stage 1 ──► stage 2 ──► … ──► stage n ──────────► websocket client
-                               │                               (signals + ml_result + quality)
-                               ├──► ml node's input ──► Python manager ──► ml_result
-                               └──► each signal_quality node's input ──► quality report
+                          ┌── raw samples (eeg + emg, no overlap) ──────► TimescaleDB
+LSL ──► window ───────────┤
+ (stream rate,            └──► stage 1 ──► stage 2 ──► … ──► stage n ────► websocket client
+  8 EEG + 4 EMG)                       │                          (eeg + emg + ml_result + quality)
+                                       ├──► ml node's input (EEG subset) ──► Python manager ──► ml_result
+                                       └──► each signal_quality node's input ──► quality report
 ```
 
 - The window node sets how many new samples make one batch. Each batch then runs through the
@@ -89,8 +89,18 @@ LSL ──► window ──────┤
 - **The client receives the output of the last processing node**, with the window's overlap
   in front. If there are no processing nodes, that's the raw data.
 - **The database stores the raw samples**, without overlap, whatever the chain does.
+- **The channel layout comes from the LSL stream**, not from any node or setting: its channel
+  count gives the layout (up to 8 EEG channels, then up to 4 EMG; a 4-channel Muse is 4 EEG and
+  no EMG). It is sent to the client in the metadata frame (see
+  [Channel layout](websocket-protocol.md#channel-layout)).
+- **Filters only touch EEG channels.** EMG channels skip `preprocessing` stages (an EEG
+  bandpass would destroy EMG), but they are held back by the same delay as the filtered EEG
+  channels, so every channel stays aligned with the shared timestamps.
+- **Resampling applies to every channel**, since all channels share one set of timestamps.
 - The ML node receives the data at the point where it branches off the chain (so an ML node
   connected to a filter that's followed by a resample sees filtered data at the original rate).
+  The Python models still take 4 Muse channels, so only the `ML_EEG_CHANNELS` subset of EEG
+  (default the first four) is passed to Python. EMG is never sent to Python.
 - All filters and resamplers keep state between batches, so batch boundaries don't add
   artifacts.
 - Sample rates are tracked along the chain. The input rate is the LSL stream's declared rate
@@ -102,6 +112,9 @@ Chart nodes all show the same stream (the end of the chain), even when they bran
 earlier. Per-branch streams would need a protocol change.
 
 ---
+
+Settings are read once, when the session starts. To change a cutoff, window size or
+resampling rate, press Stop and then Start; the nodes are locked while streaming.
 
 ## `source`
 
@@ -146,7 +159,7 @@ filtered data.
 | `h_freq` | number \| null | `50.0` | Low-pass cutoff in Hz. `null` means **no low-pass**. |
 | `downsample_factor` | integer \| null | `null` | Not used. Use a `resample` node. |
 | `sfreq` | number | `256.0` | Not used. The backend uses the real rate at this point in the chain. |
-| `n_channels` | integer | `4` | Not used. The backend always uses 4 channels. |
+| `n_channels` | integer | `4` | Not used. The channel count comes from the LSL stream. |
 
 So `l_freq` + `h_freq` is a band-pass, `h_freq` alone a low-pass, `l_freq` alone a high-pass,
 and neither passes data through.
@@ -157,7 +170,14 @@ Checked when the stream starts: cutoffs above 0, below half the sample rate at t
 The FIR filter delays the signal by half its length: about `1.65 / transition_width` seconds,
 using the narrower of the transition widths `min(max(0.25 × l_freq, 2), l_freq)` (high-pass)
 and `min(max(0.25 × h_freq, 2), nyquist - h_freq)` (low-pass). For `l_freq: 1` that's about
-1.6 s. Use IIR for lower latency.
+1.6 s. The stage moves its output's timestamps back by that delay, so a filtered event is
+stamped when it actually happened and still lines up with labels and the raw data in the
+database; the stream just arrives that much later than real time. The first stretch of output
+(about one filter length) is the filter filling up and isn't representative. The IIR filter
+has no such delay.
+
+A FIR longer than 16,384 taps (a cutoff below about 0.05 Hz at 256 Hz) is rejected when the
+stream starts, because it would be too slow to run live. Raise the cutoff or use IIR.
 
 Frontend: the filter node sends `lowpass` as `{l_freq: null, h_freq}`, `highpass` as
 `{l_freq, h_freq: null}` and `bandpass` as both. `DEFAULT_PROCESSING` fills in the rest
@@ -215,10 +235,11 @@ The thresholds are the ones in `check_eeg_quality_moss` (`signalProcessing.py`).
 **Still open:** Signals hasn't signed off the level rule or EMG-specific thresholds. The EMG
 node uses the EEG checks for now. Both live in `signal_processing/quality.rs`.
 
-**Channels:** `EEG_CHANNELS` and `EMG_CHANNELS` in `quality.rs` say which stream channels
-belong to which signal. Today's source is a 4-channel EEG headset, so EEG is `0..4` and EMG is
-empty (the EMG node always reports `no_signal`). Update both when the 8 EEG + 4 EMG source
-(31A) lands.
+**Channels:** which stream channels a node rates comes from the session's channel layout
+(`SignalKind::channels` in `quality.rs`): the EEG node rates the EEG channels (`0..eeg`) and
+the EMG node the EMG channels (`eeg..eeg + emg`). On the 12-channel headset that is `0..8` and
+`8..12`. On a device with no EMG (a 4-channel Muse) the EMG node reports `no_signal`.
+Reports name channels by their index in the stream, so an EMG fault is `channel: 8` or higher.
 
 Changes of level are logged (`info` for strong, `warn` otherwise, with the failing channels),
 so failures can be counted from the logs without one line per batch.
