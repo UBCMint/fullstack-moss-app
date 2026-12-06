@@ -76,11 +76,11 @@ window connected to the source, terminal outputs, no loops. The backend checks a
 ## How the stages fit together
 
 ```
-                     ┌───────── raw samples (no overlap) ───────────────► TimescaleDB
-LSL ──► window ──────┤
- (stream rate)       └──► stage 1 ──► stage 2 ──► … ──► stage n ──────────► websocket client
-                               │                                            (signals + ml_result)
-                               └──► ml node's input ──► Python manager ──► ml_result
+                          ┌── raw samples (eeg + emg, no overlap) ──────► TimescaleDB
+LSL ──► window ───────────┤
+ (stream rate,            └──► stage 1 ──► stage 2 ──► … ──► stage n ────► websocket client
+  8 EEG + 4 EMG)                       │                                  (eeg + emg + ml_result)
+                                       └──► ml node's input (EEG subset) ──► Python manager ──► ml_result
 ```
 
 - The window node sets how many new samples make one batch. Each batch then runs through the
@@ -88,8 +88,18 @@ LSL ──► window ──────┤
 - **The client receives the output of the last processing node**, with the window's overlap
   in front. If there are no processing nodes, that's the raw data.
 - **The database stores the raw samples**, without overlap, whatever the chain does.
+- **The channel layout comes from the LSL stream**, not from any node or setting: its channel
+  count gives the layout (up to 8 EEG channels, then up to 4 EMG; a 4-channel Muse is 4 EEG and
+  no EMG). It is sent to the client in the metadata frame (see
+  [Channel layout](websocket-protocol.md#channel-layout)).
+- **Filters only touch EEG channels.** EMG channels skip `preprocessing` stages (an EEG
+  bandpass would destroy EMG), but they are held back by the same delay as the filtered EEG
+  channels, so every channel stays aligned with the shared timestamps.
+- **Resampling applies to every channel**, since all channels share one set of timestamps.
 - The ML node receives the data at the point where it branches off the chain (so an ML node
   connected to a filter that's followed by a resample sees filtered data at the original rate).
+  The Python models still take 4 Muse channels, so only the `ML_EEG_CHANNELS` subset of EEG
+  (default the first four) is passed to Python. EMG is never sent to Python.
 - All filters and resamplers keep state between batches, so batch boundaries don't add
   artifacts.
 - Sample rates are tracked along the chain. The input rate is the LSL stream's declared rate
@@ -148,7 +158,7 @@ filtered data.
 | `h_freq` | number \| null | `50.0` | Low-pass cutoff in Hz. `null` means **no low-pass**. |
 | `downsample_factor` | integer \| null | `null` | Not used. Use a `resample` node. |
 | `sfreq` | number | `256.0` | Not used. The backend uses the real rate at this point in the chain. |
-| `n_channels` | integer | `4` | Not used. The backend always uses 4 channels. |
+| `n_channels` | integer | `4` | Not used. The channel count comes from the LSL stream. |
 
 So `l_freq` + `h_freq` is a band-pass, `h_freq` alone a low-pass, `l_freq` alone a high-pass,
 and neither passes data through.

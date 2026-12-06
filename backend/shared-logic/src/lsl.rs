@@ -5,12 +5,15 @@
 //! - loads the Python manager named by `PIPELINE_MANAGER_SCRIPT` (default:
 //!   `moss/mock_manager.py`), only if the plan has an ML node,
 //! - connects to the first LSL stream of type `EEG`, giving up after
-//!   [`SOURCE_TIMEOUT_SECS`], and reads its nominal sample rate,
-//! - builds the [`ProcessingChain`] for that rate (cutoffs that don't fit the rate are
-//!   reported here),
-//! - collects 4-channel samples (fewer channels: dropped; extra channels: ignored), converts
-//!   LSL clock time to UTC, and every `chunk_size` samples runs the chain, runs ML on the
-//!   ML node's input, and publishes a [`SessionBatch`],
+//!   [`SOURCE_TIMEOUT_SECS`], and reads its nominal sample rate and channel count. The
+//!   channel count gives the session's [`ChannelLayout`] (EEG channels first, then EMG), which
+//!   is reported on a `oneshot` before any batch is published,
+//! - builds the [`ProcessingChain`] for that rate and layout (cutoffs that don't fit the rate
+//!   are reported here),
+//! - collects samples shaped by the layout (shorter samples: dropped; extra trailing
+//!   channels: ignored), converts LSL clock time to UTC, and every `chunk_size` samples runs
+//!   the chain, runs ML on the EEG channels the models were trained on, and publishes a
+//!   [`SessionBatch`],
 //! - on cancellation, publishes whatever samples are left as a final, shorter batch.
 //!
 //! Setup failures come back as a [`ClientError`] for the caller to send to the client.
@@ -21,29 +24,23 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use log::{error, info, warn};
 use lsl::{resolve_bypred, Pullable, StreamInlet};
-use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::Sender;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::channels::ChannelLayout;
 use crate::pipeline::ProcessingPlan;
 use crate::protocol::{ClientError, ErrorCode};
 use crate::signal_processing::chain::{Block, ProcessingChain};
-use crate::signal_processing::pipeline_gateway::{MlRequest, PipelineGateway, PipelineOutput};
+use crate::signal_processing::pipeline_gateway::{MlChannelSelection, MlRequest, PipelineGateway};
 
-pub const N_CHANNELS: usize = 4;
+// Re-exported so `crate::lsl::EEGDataPacket` keeps working.
+pub use crate::packet::EEGDataPacket;
 
 pub const SOURCE_TIMEOUT_SECS: u64 = 10;
 
 // muse 2 rate, used if the stream doesn't declare one
 const FALLBACK_SAMPLE_RATE: f64 = 256.0;
-
-// what the websocket client receives (see backend/docs/websocket-protocol.md)
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct EEGDataPacket {
-    pub timestamps: Vec<DateTime<Utc>>,
-    pub signals: Vec<Vec<f64>>,
-    pub ml_result: Option<PipelineOutput>,
-}
 
 // raw (no overlap) goes to the db, processed goes to the client
 #[derive(Debug, Clone)]
@@ -58,11 +55,13 @@ struct MlRunner {
     after_stage: usize,
 }
 
-// Runs until cancelled. Errors are sent to the client by the caller.
+// Runs until cancelled. Errors are sent to the client by the caller. Once the stream is found,
+// its channel layout is sent on `layout_tx`, before any batch is published.
 pub async fn receive_eeg(
     tx: Sender<Arc<SessionBatch>>,
     cancel_token: CancellationToken,
     plan: ProcessingPlan,
+    layout_tx: oneshot::Sender<ChannelLayout>,
 ) -> Result<(u32, u32), ClientError> {
     info!(
         "Starting EEG data receiver: window={:?}, {} stage(s), ml={}",
@@ -72,35 +71,43 @@ pub async fn receive_eeg(
     );
 
     let result = tokio::task::spawn_blocking(move || {
-        let gateway = match &plan.ml {
-            Some(_) => {
+        let Some((inlet, sample_rate, layout)) = setup_eeg_stream(&cancel_token)? else {
+            return Ok((0, 0)); // cancelled while waiting for a stream
+        };
+        // The websocket side sends the client this layout before the first batch.
+        let _ = layout_tx.send(layout);
+
+        let chain = ProcessingChain::new(&plan, sample_rate, &layout)?;
+
+        // The ML models take a fixed subset of the EEG channels; EMG is never a model input.
+        let ml = match &plan.ml {
+            Some(tap) => {
+                let selection = MlChannelSelection::from_env(&layout).map_err(|e| {
+                    error!("Invalid ML channel selection: {}", e);
+                    ClientError::new(
+                        ErrorCode::PipelineInitFailed,
+                        format!("The ML model can't use this device's channels: {}", e),
+                    )
+                })?;
+                info!("ML input uses EEG channels {:?}", selection.indices());
                 let path = std::env::var("PIPELINE_MANAGER_SCRIPT").unwrap_or_else(|_| {
                     "/app/shared-logic/src/signal_processing/moss/mock_manager.py".to_string()
                 });
-                let gateway = PipelineGateway::new(&path).map_err(|e| {
+                let gateway = PipelineGateway::new(&path, selection).map_err(|e| {
                     error!("Failed to initialize pipeline gateway from {}: {}", path, e);
                     ClientError::new(
                         ErrorCode::PipelineInitFailed,
                         "The ML model couldn't be loaded.",
                     )
                 })?;
-                Some(gateway)
+                Some(MlRunner {
+                    gateway,
+                    request: MlRequest::new(tap, chain.rate_after(tap.after_stage)),
+                    after_stage: tap.after_stage,
+                })
             }
             None => None,
         };
-
-        let Some((inlet, sample_rate)) = setup_eeg_stream(&cancel_token)? else {
-            return Ok((0, 0)); // cancelled while waiting for a stream
-        };
-
-        let chain = ProcessingChain::new(&plan, sample_rate, N_CHANNELS)?;
-        let ml = gateway
-            .zip(plan.ml.as_ref())
-            .map(|(gateway, tap)| MlRunner {
-                gateway,
-                request: MlRequest::new(tap, chain.rate_after(tap.after_stage)),
-                after_stage: tap.after_stage,
-            });
 
         Ok(run_eeg_collection(
             inlet,
@@ -109,6 +116,7 @@ pub async fn receive_eeg(
             plan.window.chunk_size,
             chain,
             ml,
+            layout,
         ))
     });
 
@@ -131,10 +139,11 @@ pub async fn receive_eeg(
     }
 }
 
-// Returns the inlet and its sample rate, or None if cancelled while waiting.
+// Returns the inlet, its sample rate and the channel layout its channel count implies, or
+// None if cancelled while waiting.
 fn setup_eeg_stream(
     cancel_token: &CancellationToken,
-) -> Result<Option<(StreamInlet, f64)>, ClientError> {
+) -> Result<Option<(StreamInlet, f64, ChannelLayout)>, ClientError> {
     let deadline = Instant::now() + Duration::from_secs(SOURCE_TIMEOUT_SECS);
     let no_source = || {
         ClientError::new(
@@ -173,12 +182,30 @@ fn setup_eeg_stream(
         FALLBACK_SAMPLE_RATE
     };
 
-    info!("EEG stream found ({} Hz), creating inlet", sample_rate);
+    let stream_channels = usize::try_from(info.channel_count()).unwrap_or(0);
+    let layout = ChannelLayout::from_stream_channels(stream_channels).map_err(|e| {
+        error!("Unusable EEG stream: {}", e);
+        ClientError::new(
+            ErrorCode::NoSource,
+            format!(
+                "The EEG stream reports {} channels, which can't be used: {}.",
+                stream_channels, e
+            ),
+        )
+    })?;
+
+    info!(
+        "EEG stream found ({} Hz, {} channels: {} EEG + {} EMG), creating inlet",
+        sample_rate,
+        stream_channels,
+        layout.eeg(),
+        layout.emg()
+    );
     let inlet = StreamInlet::new(&info, 1000, 0, true).map_err(|e| {
         error!("Could not create StreamInlet: {}", e);
         no_source()
     })?;
-    Ok(Some((inlet, sample_rate)))
+    Ok(Some((inlet, sample_rate, layout)))
 }
 
 // Main EEG data collection loop.
@@ -190,18 +217,19 @@ fn run_eeg_collection(
     chunk_size: usize,
     mut chain: ProcessingChain,
     ml: Option<MlRunner>,
+    layout: ChannelLayout,
 ) -> (u32, u32) {
     let mut count = 0;
     let mut drop = 0;
-    let mut pending = Block::empty(N_CHANNELS);
+    let mut pending = Block::empty(layout.total());
 
     // Calculate the offset between LSL clock and Unix epoch
     let lsl_to_unix_offset =
         Utc::now().timestamp_nanos_opt().unwrap() as f64 / 1_000_000_000.0 - lsl::local_clock();
 
     let mut publish = |pending: &mut Block, count: &mut u32, drop: &mut u32| {
-        let window = std::mem::replace(pending, Block::empty(N_CHANNELS));
-        match process_and_send(window, &mut chain, ml.as_ref(), &tx) {
+        let window = std::mem::replace(pending, Block::empty(layout.total()));
+        match process_and_send(window, &mut chain, ml.as_ref(), &tx, &layout) {
             Ok(()) => *count += 1,
             Err(e) => {
                 error!("Process/send error: {}", e);
@@ -223,7 +251,12 @@ fn run_eeg_collection(
         // Pull sample with timeout of 1 sec. If it does not see data for 1s, it returns.
         match inlet.pull_sample(1.0) {
             Ok((sample, timestamp)) => {
-                match accumulate_sample(&sample, timestamp + lsl_to_unix_offset, &mut pending) {
+                match accumulate_sample(
+                    &sample,
+                    timestamp + lsl_to_unix_offset,
+                    &mut pending,
+                    &layout,
+                ) {
                     Ok(()) if pending.len() >= chunk_size => {
                         publish(&mut pending, &mut count, &mut drop);
                     }
@@ -251,13 +284,18 @@ fn run_eeg_collection(
     (count, drop)
 }
 
-// Requires at least 4 channels in sample.
-fn accumulate_sample(sample: &[f32], timestamp: f64, pending: &mut Block) -> Result<(), String> {
-    if sample.len() < N_CHANNELS {
+// Requires at least `layout.total()` channels in the sample; extra trailing channels are ignored.
+fn accumulate_sample(
+    sample: &[f32],
+    timestamp: f64,
+    pending: &mut Block,
+    layout: &ChannelLayout,
+) -> Result<(), String> {
+    if sample.len() < layout.total() {
         return Err(format!(
             "Invalid sample length: got {} channels, expected at least {}",
             sample.len(),
-            N_CHANNELS
+            layout.total()
         ));
     }
 
@@ -280,6 +318,7 @@ fn process_and_send(
     chain: &mut ProcessingChain,
     ml: Option<&MlRunner>,
     tx: &Sender<Arc<SessionBatch>>,
+    layout: &ChannelLayout,
 ) -> Result<(), String> {
     if window.is_empty() {
         return Err("Empty window".to_string());
@@ -292,7 +331,9 @@ fn process_and_send(
         if input.is_empty() {
             return None;
         }
-        match ml.gateway.call_pipeline(&ml.request, &input.signals) {
+        // EEG channels come first; EMG is never a model input
+        let eeg = &input.signals[..layout.eeg().min(input.signals.len())];
+        match ml.gateway.call_pipeline(&ml.request, eeg) {
             Ok(Some(output)) => {
                 info!(
                     "ML result: task={}, label={}, confidence={:.2}",
@@ -315,16 +356,13 @@ fn process_and_send(
         .pop()
         .expect("chain returns at least the raw window");
     let batch = SessionBatch {
-        raw: EEGDataPacket {
-            timestamps: window.timestamps,
-            signals: window.signals,
-            ml_result: None,
-        },
-        processed: EEGDataPacket {
-            timestamps: processed.timestamps,
-            signals: processed.signals,
+        raw: EEGDataPacket::from_signals(layout, window.timestamps, window.signals, None),
+        processed: EEGDataPacket::from_signals(
+            layout,
+            processed.timestamps,
+            processed.signals,
             ml_result,
-        },
+        ),
     };
 
     tx.send(Arc::new(batch))
