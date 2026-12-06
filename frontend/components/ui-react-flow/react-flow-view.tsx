@@ -288,6 +288,8 @@ const ReactFlowInterface = () => {
                 setNodes((nds) =>
                     nds.map((n) => ({ ...n, selected: n.id === error.node_id }))
                 );
+                // outline the node and show the message on it, like Start-time problems
+                setStartIssues({ [error.node_id]: error.message });
             }
         };
         window.addEventListener('pipeline-error', onPipelineError);

@@ -11,6 +11,7 @@ import type {
     QualityReport,
     QualitySignal,
 } from '@/lib/pipeline';
+import type { ChannelLayout } from '@/lib/channels';
 import { useNodeConnection } from '../use-node-connection';
 
 // Ella's EEG & EMG Signal Quality frames (task 35); the red error card is from her older
@@ -78,13 +79,23 @@ const handleStyle = (side: 'left' | 'right'): React.CSSProperties => ({
     pointerEvents: 'all',
 });
 
-// "Channel 3 (flat signal)": channels are shown 1-based
-const describeFailing = (report: QualityReport) =>
+// "EEG 3 (flat signal)": a report names a channel by its index in the stream (EEG first, then
+// EMG), so look its name up in the layout the server sent; fall back to a 1-based number.
+const channelName = (index: number, layout: ChannelLayout | null) => {
+    const eeg = layout?.eeg ?? [];
+    const emg = layout?.emg ?? [];
+    return (
+        (index < eeg.length ? eeg[index] : emg[index - eeg.length]) ??
+        `Channel ${index + 1}`
+    );
+};
+
+const describeFailing = (report: QualityReport, layout: ChannelLayout | null) =>
     report.channels
         .filter((c) => c.issues.length > 0)
         .map(
             (c) =>
-                `Channel ${c.channel + 1} (${c.issues.map((i) => ISSUE_TEXT[i]).join(', ')})`
+                `${channelName(c.channel, layout)} (${c.issues.map((i) => ISSUE_TEXT[i]).join(', ')})`
         )
         .join(', ');
 
@@ -100,7 +111,7 @@ function SignalQualityNode({
 }: SignalQualityNodeProps & { signal: QualitySignal }) {
     const { connected } = useNodeConnection(id);
     const { dataStreaming } = useGlobalContext();
-    const { subscribeQuality } = useWebSocketContext();
+    const { subscribeQuality, channelLayout } = useWebSocketContext();
     const [report, setReport] = React.useState<QualityReport | null>(null);
     const [dismissed, setDismissed] = React.useState(false);
 
@@ -208,7 +219,7 @@ function SignalQualityNode({
                             <div>
                                 {copy.fix}
                                 <p className="mt-1 text-[14px] text-gray-600">
-                                    {describeFailing(report)}
+                                    {describeFailing(report, channelLayout)}
                                 </p>
                             </div>
                         </div>
