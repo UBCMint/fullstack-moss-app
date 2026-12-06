@@ -64,6 +64,23 @@ impl EEGDataPacket {
         }
     }
 
+    /// Builds a packet from channel-major `signals` as the processing chain produces them:
+    /// EEG channels first, then EMG, `layout.eeg()` of the former.
+    pub fn from_signals(
+        layout: &ChannelLayout,
+        timestamps: Vec<DateTime<Utc>>,
+        mut signals: Vec<Vec<f64>>,
+        ml_result: Option<PipelineOutput>,
+    ) -> Self {
+        let emg = signals.split_off(layout.eeg().min(signals.len()));
+        Self {
+            timestamps,
+            eeg: signals,
+            emg,
+            ml_result,
+        }
+    }
+
     /// The layout this packet was built with.
     pub fn layout(&self) -> ChannelLayout {
         ChannelLayout::new(self.eeg.len(), self.emg.len()).unwrap_or_default()
@@ -179,6 +196,16 @@ mod tests {
             packet.push_sample(ts(i as i64), sample).unwrap();
         }
         packet
+    }
+
+    #[test]
+    fn from_signals_splits_chain_output_into_eeg_and_emg() {
+        let layout = ChannelLayout::new(2, 1).unwrap();
+        let signals = vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]];
+        let packet = EEGDataPacket::from_signals(&layout, vec![ts(0), ts(1)], signals, None);
+        assert_eq!(packet.eeg, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+        assert_eq!(packet.emg, vec![vec![5.0, 6.0]]);
+        assert_eq!(packet.len(), 2);
     }
 
     #[test]

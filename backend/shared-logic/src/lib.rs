@@ -8,4 +8,5 @@ pub mod models;
 pub mod packet;
 pub use models::{NewUser, TimeSeriesData, User};
 pub mod pipeline;
+pub mod protocol;
 pub mod signal_processing;
