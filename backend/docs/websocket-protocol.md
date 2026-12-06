@@ -30,15 +30,20 @@ the WebSocket-auth backlog note from the session-auth task).
 | Subprotocol / auth | None. |
 | Frames | Text only. The server ignores binary, ping and pong frames from the client (tungstenite replies to pings automatically). |
 | Sessions per connection | One. Each connection runs one pipeline, writes to one session, and then ends. To change the pipeline, close the connection and open a new one. |
+| Server → client frames | Data batches, the `{"type": "error", ...}` frame, and the text `confirmed closing`. |
 
 ## Lifecycle
 
 ```
 client                                         server
   |  ---- TCP + websocket upgrade ---------------> |
-  |  ---- init message (JSON text) --------------> |  parse; on failure log and keep waiting
+  |  ---- init message (JSON text) --------------> |  parse + compile the graph
+  |  <--- error frame, then Close (if invalid) --- |
   |                                                |  start_broadcast(): start EEG source,
-  |                                                |  batching + ML, DB writer, ws writer
+  |  <--- metadata (JSON text) ------------------- |  channel layout, sent once the stream is found
+  |                                                |  batching + processing + ML, DB writer,
+  |                                                |  ws writer
+  |  <--- error frame (if the stream can't start)  |
   |  <--- batch (JSON text) ---------------------- |
   |  <--- batch ---------------------------------- |  repeats once per window
   |  ...                                           |
@@ -51,18 +56,21 @@ client                                         server
 
 ### 1. Init message (client → server)
 
-The first non-empty text frame that parses as the JSON below is treated as the init message.
-Text frames before it that don't parse are logged and skipped. Non-text frames are skipped.
+The first non-empty text frame is the init message. Non-text frames before it are skipped.
 
 ```json
 {
   "session_id": "42",
   "nodes": [
-    { "type": "window",        "config": { "chunk_size": 64, "overlap_size": 0 } },
-    { "type": "preprocessing", "config": { "apply_bandpass": true, "apply_quality_check": true,
-                                           "use_iir": false, "l_freq": 1.0, "h_freq": 50.0,
-                                           "downsample_factor": null, "sfreq": 256.0, "n_channels": 4 } },
-    { "type": "ml",            "config": { "model": "Stress" } }
+    { "id": "source-1", "type": "source",        "config": {} },
+    { "id": "window-1", "type": "window",        "config": { "chunk_size": 64, "overlap_size": 0 } },
+    { "id": "filter-1", "type": "preprocessing", "config": { "apply_bandpass": true, "l_freq": 1.0, "h_freq": 30.0 } },
+    { "id": "ml-1",     "type": "ml",            "config": { "model": "Stress" } }
+  ],
+  "edges": [
+    { "source": "source-1", "target": "window-1" },
+    { "source": "window-1", "target": "filter-1" },
+    { "source": "filter-1", "target": "ml-1" }
   ]
 }
 ```
@@ -70,37 +78,120 @@ Text frames before it that don't parse are logged and skipped. Non-text frames a
 | Field | Type | Notes |
 |---|---|---|
 | `session_id` | string | Decimal integer **as a string**, the id of a row in `sessions` (created through the REST API beforehand). Parsed with `parse::<i32>()`. If that fails, the server **quietly uses `0`**. |
-| `nodes` | array of `{type, config}` | Adjacently tagged enum `shared_logic::pipeline::Node`. Order doesn't matter: the server uses the **first** node of each type and ignores the rest. The array can be empty, in which case every stage uses its default. |
+| `nodes` | array of `{id, type, config}` | Every node on the canvas. See [pipeline-nodes.md](pipeline-nodes.md) for the types and configs. |
+| `edges` | array of `{source, target}` | Connections between node ids. They set the processing order. Optional, but without edges only a lone `source` node is valid. |
 
-`type` must be exactly `"window"`, `"preprocessing"` or `"ml"`. One unknown `type`, or one
-missing required config field, makes the **whole message** fail to parse (see
-[Error behaviour](#error-behaviour)).
+If the message can't be read (bad JSON, unknown node `type`, a field of the wrong type), the
+server sends an `invalid_message` [error frame](#error-frame-server--client) and closes the
+connection. If the graph breaks a rule in
+[pipeline-nodes.md § Graph rules](pipeline-nodes.md#graph-rules), it sends an
+`invalid_pipeline` error frame naming the node, and closes the connection.
 
-**Currently only one init message is read**. Text frames sent after it other than `"clientClosing"` are
-ignored, including a second pipeline payload. For any changes to the pipeline, the connection needs to be closed and a new one started with the updated init message (see [Known issues](#known-issues)).
+**Only one init message is read**. Text frames sent after it other than `"clientClosing"` are
+ignored, including a second pipeline payload. To change the pipeline, close the connection and
+start a new one with the updated init message. The frontend locks the canvas while streaming.
 
-### 2. Data batches (server → client)
+### 2. Stream metadata (server → client)
+
+Right after a valid init message, and before any batch, the server sends one text frame
+describing the channel layout (`shared_logic::packet::StreamMetadata`):
+
+```json
+{
+  "type": "metadata",
+  "channels": {
+    "eeg": ["EEG 1", "EEG 2", "EEG 3", "EEG 4", "EEG 5", "EEG 6", "EEG 7", "EEG 8"],
+    "emg": ["EMG 1", "EMG 2", "EMG 3", "EMG 4"]
+  }
+}
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `type` | `"metadata"` | Distinguishes this frame from batches, which have no `type` field. |
+| `channels.eeg` | string[E] | One display name per EEG channel, in the same order as a batch's `eeg` arrays. `E` is the EEG channel count. |
+| `channels.emg` | string[M] | Same for EMG. Can be `[]`. |
+
+Every batch in the session has exactly `E` EEG and `M` EMG channels. Names come from
+`EEG_CHANNEL_LABELS` / `EMG_CHANNEL_LABELS` (see [Channel layout](#channel-layout)) and default
+to `EEG 1..E`, `EMG 1..M`. Clients should use this message rather than hardcoding a layout,
+so a board with a different channel count works without a client change.
+
+It is sent once per connection, **as soon as the LSL stream has been found** (the layout comes
+from the stream's channel count), and before the first batch. If no stream is found, no
+metadata is sent and an error frame follows instead. If it can't be sent, the session doesn't
+start (logged).
+
+### 3. Data batches (server → client)
 
 Each batch is one text frame holding a JSON-serialized `shared_logic::lsl::EEGDataPacket`:
 
 ```json
 {
   "timestamps": ["2026-03-11T03:55:22.715574979Z", "2026-03-11T03:55:22.719612001Z", "..."],
-  "signals": [
-    [12.5, 80.1, "..."],
-    [44.0,  3.2, "..."],
-    [91.7, 55.5, "..."],
-    [ 0.4, 67.9, "..."]
+  "eeg": [
+    [12.5, -8.1, "..."],
+    "... 8 channels in total ..."
   ],
-  "ml_result": { "overall_label": "focused", "confidence": 0.85, "task": "focus" }
+  "emg": [
+    [ 1.9, -2.4, "..."],
+    "... 4 channels in total ..."
+  ],
+  "ml_result": { "overall_label": "focused", "confidence": 0.85, "task": "focus" },
+  "quality": [
+    {
+      "node_id": "quality-1",
+      "signal": "eeg",
+      "level": "poor",
+      "channels": [
+        { "channel": 0, "issues": [] },
+        { "channel": 1, "issues": [] },
+        { "channel": 2, "issues": ["flatline"] },
+        { "channel": 3, "issues": [] }
+      ]
+    }
+  ]
 }
 ```
 
 | Field | Type | Notes |
 |---|---|---|
-| `timestamps` | string[] | RFC 3339 UTC with nanosecond precision (chrono `DateTime<Utc>`). This is the LSL sample time converted to wall-clock time. Length is `N`. |
-| `signals` | number[4][N] | **Channel-major**: `signals[c][i]` is channel `c` at `timestamps[i]`. There are always exactly 4 channels (Muse TP9, AF7, AF8, TP10 order when using a real headset). |
+| `timestamps` | string[] | RFC 3339 UTC with nanosecond precision (chrono `DateTime<Utc>`). This is the LSL sample time converted to wall-clock time. Length is `N`. Shared by every EEG and EMG channel. |
+| `eeg` | number[E][N] | **Channel-major**: `eeg[c][i]` is EEG channel `c` at `timestamps[i]`, in microvolts. `E` is the number of EEG channels in the layout (see [Channel layout](#channel-layout)). This is the output of the **last processing node** in the pipeline (raw if there are none). |
+| `emg` | number[M][N] | Same shape for EMG: `emg[c][i]`. `M` is the number of EMG channels. Can be `[]` for a device without EMG. Filter nodes don't touch EMG channels (they are only delayed to stay aligned). |
 | `ml_result` | object \| null | Output of the Python pipeline for this batch. It is `null` when the pipeline returned no classifier output or failed. See below. |
+| `quality` | object[] | One report per `signal_quality` node, in chain order. **Left out** when the pipeline has no quality node, or the batch is under 10 samples (too short to rate). See below. |
+
+`E` and `M` are fixed for a server process (see [Channel layout](#channel-layout)), so every
+batch of a session has the same shape. The previous `signals` field is gone.
+
+#### Channel layout
+
+The channel layout is read from the **LSL stream** the server connects to, not from the init
+message or the environment (`shared_logic::channels::ChannelLayout::from_stream_channels`).
+Each LSL sample carries the EEG channels first, then the EMG channels, so the stream's channel
+count decides the layout:
+
+| Stream channels | Layout |
+|---|---|
+| 4 (Muse) | 4 EEG + 0 EMG |
+| 5–8 | that many EEG, no EMG |
+| 9–12 | 8 EEG + the rest as EMG (12 = the Signals headset: 8 EEG + 4 EMG) |
+| more than 12 | 8 EEG + 4 EMG; extra trailing channels are ignored |
+| 0 | not usable: `no_source` error |
+
+These optional environment variables on the websocket server still apply:
+
+| Env var | Default | Range | Meaning |
+|---|---|---|---|
+| `EEG_CHANNEL_LABELS` | `EEG 1,...,EEG n` | exactly one name per EEG channel of the stream | EEG channel names sent in the [metadata message](#2-stream-metadata-server--client), e.g. `TP9,AF7,AF8,TP10`. A wrong number of names is ignored with a warning. |
+| `EMG_CHANNEL_LABELS` | `EMG 1,...,EMG n` | exactly one name per EMG channel (empty for 0) | EMG channel names for the metadata message |
+| `ML_EEG_CHANNELS` | `0,1,2,3` | 4 distinct indices below the stream's EEG channel count | Which EEG channels (0-based, in order) are passed to the Python models |
+| `EEG_CHANNEL_COUNT` / `EMG_CHANNEL_COUNT` | `8` / `4` | 0–8 / 0–4 | **Mock source only:** how many channels the built-in mock generator streams. A real session ignores them. |
+
+The Python models are still the 4-channel Muse models, so `pipeline_gateway.rs` passes them
+only the `ML_EEG_CHANNELS` subset of `eeg`, never EMG. `eeg`/`emg` in the batch always
+carry every channel.
 
 `ml_result` fields (`PipelineOutput`):
 
@@ -110,28 +201,57 @@ Each batch is one text frame holding a JSON-serialized `shared_logic::lsl::EEGDa
 | `confidence` | number | Usually 0–1. |
 | `task` | string | Which classification task produced the label, e.g. `"focus"`. |
 
-Batch size `N`:
+`quality` entries (`QualityReport`, rules in `pipeline-nodes.md`):
 
-- First batch: `chunk_size`.
-- Later batches, when `overlap_size > 0`: `overlap_size + chunk_size`. The last `overlap_size`
-  samples of the previous batch are repeated at the front. **Their timestamps are not the
-  original ones.** They are all copies of the first new sample's timestamp. Clients that
-  plot by timestamp should drop the first `overlap_size` points of every batch after the first.
-- The final batch, flushed on `clientClosing`, can be shorter than `chunk_size` and has no
-  overlap prefix.
+| Field | Type | Notes |
+|---|---|---|
+| `node_id` | string | The `signal_quality` node this report is for. |
+| `signal` | `"eeg"` \| `"emg"` | Which channels were rated. |
+| `level` | `"strong"` \| `"moderate"` \| `"poor"` \| `"no_signal"` | Overall rating for this batch. |
+| `channels` | object[] | One per rated channel: `channel` (index into the stream) and `issues` (any of `"empty"`, `"flatline"`, `"railing"`, `"line_noise"`; empty when it passes). |
 
-`signals` always holds the **raw** samples. Preprocessing settings change only what the ML
-stage sees. They do not change the data streamed to the client or written to the database.
-See [pipeline-nodes.md](pipeline-nodes.md).
+Batch size `N`, with `r = rate at the end of the chain / stream rate` (`1` without a
+`resample` node):
 
-Rate: about `sample_rate / chunk_size` batches per second, so roughly 4/s at the defaults
+- First batch: about `chunk_size × r`.
+- Later batches: about `(chunk_size + overlap_size) × r`. The overlap samples at the front
+  repeat the end of the previous batch, **with their real timestamps**, so clients that plot by
+  timestamp should drop points they've already drawn.
+- The final batch, flushed on `clientClosing`, can be shorter.
+- A batch can be empty after heavy downsampling with a small window.
+
+The database stores the **raw** samples of each batch (no overlap, no processing), whatever the
+pipeline does. See [pipeline-nodes.md](pipeline-nodes.md).
+
+Rate: about `stream_rate / chunk_size` batches per second, so roughly 4/s at the defaults
 (256 Hz, chunk 64).
 
-### 3. Graceful close: `clientClosing` / `confirmed closing`
+### Error frame (server → client)
+
+Sent instead of data when a session can't start, before the server stops:
+
+```json
+{ "type": "error", "code": "invalid_pipeline", "message": "Low cutoff (60 Hz) must be below the high cutoff (30 Hz).", "node_id": "filter-1" }
+```
+
+| `code` | When | What happens next |
+|---|---|---|
+| `invalid_message` | The init message can't be parsed. | The server closes the connection. |
+| `invalid_pipeline` | The graph breaks a rule, or a setting doesn't fit the stream's sample rate (checked once the stream is found). `node_id` names the node. | Before streaming: the server closes the connection. After the stream is found: the pipeline stops; the client should send `clientClosing` as usual. |
+| `no_source` | No LSL stream of type `EEG` was found within 10 s, or it reports no usable channels. | The pipeline stops; send `clientClosing`. |
+| `pipeline_init_failed` | The pipeline has an ML node and the Python manager couldn't be loaded, or the device doesn't have the EEG channels the models need. | The pipeline stops; send `clientClosing`. |
+| `internal_error` | The acquisition task panicked, or the mock source's channel settings are invalid. | The pipeline stops; send `clientClosing`. |
+
+`node_id` is left out when the error isn't about one node. The frontend shows `message` as a
+notification, selects the node named by `node_id`, and stops streaming
+(`WebSocketContext.tsx`, `react-flow-view.tsx`).
+
+### 4. Graceful close: `clientClosing` / `confirmed closing`
 
 1. The client sends the exact text frame `clientClosing`, case-sensitive, with no JSON wrapper.
 2. The server cancels the session's `CancellationToken`. The mock generator stops, and the
-   acquisition loop sends any samples left in the current window as a final batch and exits.
+   acquisition loop runs any samples left in the current window through the pipeline as a
+   final batch and exits.
 3. The server waits for the acquisition task to finish, then sends the text frame
    `confirmed closing`.
 4. The server stops reading from the socket and drops the connection without sending a Close
@@ -142,7 +262,7 @@ it before sending `confirmed closing`. So the final flushed batch can arrive **a
 `confirmed closing`, or not at all if the client has already closed. Database writes are not
 affected by this.
 
-### 4. Other ways a connection ends
+### 5. Other ways a connection ends
 
 | Trigger | Server behaviour |
 |---|---|
@@ -156,17 +276,21 @@ Until the known issue is fixed, closing any other way leaks a background pipelin
 
 ## Error behaviour
 
-The server **never sends an error message to the client**. Every failure is either logged on
-the server (`RUST_LOG=info` or higher) or shows up as missing or `null` data. What the client
-sees in each case:
+Errors that stop a session are sent as an [error frame](#error-frame-server--client). Errors
+during a running session are only logged on the server (`RUST_LOG=info` or higher) or show up
+as missing or `null` data:
 
 | Failure | Where | What the client sees |
 |---|---|---|
-| Init JSON is invalid, has an unknown node `type`, or is missing a required config field | `websocket-server` | Nothing. The server logs `Failed to parse init message JSON: ...` and keeps waiting for another init message. The connection stays open with no data. |
+| Init message can't be parsed, or the graph is invalid | `websocket-server` | `invalid_message` / `invalid_pipeline` error frame, then the connection closes. |
+| A setting doesn't fit the stream's rate (e.g. a cutoff above Nyquist) | `lsl.rs` | `invalid_pipeline` error frame with `node_id`. No batches. |
 | `session_id` is not an integer | `websocket-server` | Normal streaming, but the rows are written to session `0`. If session 0 doesn't exist, every DB insert fails (logged). |
-| The Python manager script can't be loaded (`PIPELINE_MANAGER_SCRIPT` is wrong) | `lsl.rs` | No batches. Acquisition stops right away. `clientClosing` still gets `confirmed closing`. |
-| No LSL stream of type `EEG` exists | `lsl.rs` | No batches. `resolve_bypred` waits **forever**. In this state `clientClosing` never gets `confirmed closing`, because the server is waiting on a task that never finishes, so the client's timeout is the only way out. |
-| A sample has fewer than 4 channels | `lsl.rs` | The sample is dropped. Channels beyond 4 are ignored without a message. |
+| The pipeline has an ML node and the Python manager script can't be loaded | `lsl.rs` | `pipeline_init_failed` error frame. No batches. |
+| The ML node needs EEG channels the stream doesn't have (`ML_EEG_CHANNELS` out of range, or fewer than 4 EEG channels) | `lsl.rs` | `pipeline_init_failed` error frame. No batches. |
+| No LSL stream of type `EEG` within 10 s, or one with 0 channels | `lsl.rs` | `no_source` error frame. No batches. |
+| `EEG_CHANNEL_COUNT` / `EMG_CHANNEL_COUNT` invalid (these size the mock source only) | `bc.rs` | `internal_error` error frame. No batches. |
+| `EEG_CHANNEL_LABELS` / `EMG_CHANNEL_LABELS` don't match the stream's layout | `bc.rs` | A warning is logged and generic names (`EEG 1…`) are sent in the metadata frame. |
+| A sample has fewer channels than the stream declared | `lsl.rs` | The sample is dropped. Channels beyond 8 EEG + 4 EMG are ignored without a message. |
 | The Python pipeline raises, or returns no `classifier_output` | `pipeline_gateway.rs` | The batch is still sent, with `ml_result: null`. |
 | The websocket writer falls behind by more than 1000 batches | `bc.rs` | Batches are skipped without notice. The DB writer has its own 1000-batch buffer. |
 | A DB insert fails | `bc.rs` | Nothing. Streaming continues. Rows that duplicate an existing `(session_id, time)` are skipped without notice. |
@@ -175,8 +299,10 @@ sees in each case:
 ## Data source: mock vs. real headset
 
 `bc::start_broadcast` always starts `mockeeg::generate_mock_data`. It publishes an LSL outlet
-named `MyStream` (type `EEG`, 4 × float32 channels, nominal 256 Hz, values uniformly random in
-`[0, 100)`). The acquisition loop then connects to **the first LSL stream of type `EEG` that it
+named `MyStream` (type `EEG`, one float32 channel per layout channel, EEG then EMG, paced at
+256 Hz). The EEG channels carry theta/alpha/beta rhythms, background noise, 60 Hz mains and an
+eye blink every 5 s on the first two channels; the EMG channels carry a quiet baseline with a
+1 s contraction burst every 4 s, staggered per channel (see `mockeeg.rs`). The acquisition loop then connects to **the first LSL stream of type `EEG` that it
 finds**. If `muselsl stream` is also running, or more than one client is connected, which
 stream gets picked is effectively random. To use a real headset, comment out the mock spawn
 block in `bc.rs` and run `muselsl stream`.
@@ -186,16 +312,10 @@ block in `bc.rs` and run `muselsl stream`.
 These are listed so the spec describes how the code behaves today. Each one should be fixed in
 code and then removed from this list alongside any update to this document.
 
-1. **Pipelines with a filter node never start.** The frontend's filter-node config
-   (`DEFAULT_PROCESSING` in `react-flow-view.tsx`, and `filter-node.tsx`) leaves out
-   `apply_quality_check`. That field is required by `PreprocessingConfig`, so the init message
-   fails to parse and the connection sits idle.
-2. A Close frame or a disconnect without `clientClosing` leaks the session's pipeline (see §4). The EEG source, the ML loop and the DB writer keep running and keep inserting rows for the session until the process restarts.
-3. Overlap samples have made-up timestamps. Because of `ON CONFLICT (session_id, time) DO NOTHING`,
-   the DB stores the first *overlap* sample at the first new sample's timestamp and drops the
-   real one. With `overlap_size > 0`, one stored sample per batch is wrong.
-4. The final batch can race `confirmed closing` (see §3).
-5. Errors are never reported to the client. A protocol-level error message (for example
-   `{"error": "...", "code": "..."}`) would let the frontend show why a session isn't streaming.
-6. Runtime pipeline updates are not supported. `lsl.rs` has a `watch` channel set up for
-   window config changes, but its sender is dropped right away, so nothing can push an update. The frontend currently re-sends the payload every time the graph changes, but those updates do nothing until the next connection.
+1. A Close frame or a disconnect without `clientClosing` leaks the session's pipeline (see §5). The EEG source, the ML loop and the DB writer keep running and keep inserting rows for the session until the process restarts.
+2. The final batch can race `confirmed closing` (see §4).
+3. Runtime pipeline updates are not supported: the pipeline is fixed for the life of the
+   connection, and the frontend locks the canvas while streaming. Changing it means stopping
+   and starting again.
+4. All chart nodes show the same stream (the end of the processing chain), even when they
+   branch off earlier in the pipeline.

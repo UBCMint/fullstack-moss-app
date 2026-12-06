@@ -33,6 +33,10 @@ import ResamplingNode from '@/components/nodes/resampling-node/resampling-node';
 import SignalGraphNode from '@/components/nodes/signal-graph-node/signal-graph-node';
 import WindowNode from '@/components/nodes/window-node/window-node';
 import LabelNode from '@/components/nodes/label-node/label-node';
+import {
+    EegQualityNode,
+    EmgQualityNode,
+} from '@/components/nodes/signal-quality-node/signal-quality-node';
 
 import Sidebar from '@/components/ui-sidebar/sidebar';
 import {
@@ -50,6 +54,7 @@ import {
 } from '@/lib/pipeline-validation';
 import { NodeIssuesContext, withNodeFeedback } from './node-feedback';
 import { useNotifications } from '@/components/notifications';
+import type { PipelineServerError } from '@/lib/pipeline';
 import { useGlobalContext } from '@/context/GlobalContext';
 
 // Every node is wrapped so it can show its grey-node hint and Start-time issue.
@@ -59,6 +64,8 @@ const nodeTypes = Object.fromEntries(
         'artifact-node': ArtifactNode,
         'filter-node': FilterNode,
         'resampling-node': ResamplingNode,
+        'eeg-quality-node': EegQualityNode,
+        'emg-quality-node': EmgQualityNode,
         'machine-learning-node': MachineLearningNode,
         'signal-graph-node': SignalGraphNode,
         'window-node': WindowNode,
@@ -265,6 +272,30 @@ const ReactFlowInterface = () => {
         notifications,
         startPipeline,
     ]);
+
+    // show server errors and select the node they're about
+    useEffect(() => {
+        const onPipelineError = (event: Event) => {
+            const error = (event as CustomEvent<PipelineServerError>).detail;
+            notifications.error({
+                title:
+                    error.code === 'invalid_pipeline'
+                        ? 'The pipeline could not start'
+                        : 'The stream stopped',
+                description: error.message,
+            });
+            if (error.node_id) {
+                setNodes((nds) =>
+                    nds.map((n) => ({ ...n, selected: n.id === error.node_id }))
+                );
+                // outline the node and show the message on it, like Start-time problems
+                setStartIssues({ [error.node_id]: error.message });
+            }
+        };
+        window.addEventListener('pipeline-error', onPipelineError);
+        return () =>
+            window.removeEventListener('pipeline-error', onPipelineError);
+    }, [notifications, setNodes]);
 
     const onNodesChange: OnNodesChange = useCallback(
         (changes) => {
