@@ -44,8 +44,8 @@ time,eeg1,eeg2,eeg3,eeg4,eeg5,eeg6,eeg7,eeg8,emg1,emg2,emg3,emg4
 ```
 
 Channels are `DOUBLE PRECISION` columns in the `eeg_data` table; the channel
-count a session streams is configured with `EEG_CHANNEL_COUNT` /
-`EMG_CHANNEL_COUNT` (see `backend/docs/websocket-protocol.md`).
+count a session streams comes from the LSL stream it connects to (see
+`backend/docs/websocket-protocol.md`).
 
 ## Import behaviour
 
